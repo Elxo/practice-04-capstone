@@ -1,0 +1,380 @@
+[
+  { "id": "tab-example",        "type": "tab", "label": "Example",        "disabled": false, "info": "Hello-world reference flow." },
+  { "id": "tab-orchestration",  "type": "tab", "label": "Orchestration",  "disabled": false, "info": "Main order flow: CBR → transform → order → payment → inventory → notification, with full compensation paths." },
+  { "id": "tab-error-handling", "type": "tab", "label": "Error Handling", "disabled": false, "info": "Dead Letter Channel — catches unhandled errors and stores them for admin inspection." },
+  { "id": "tab-admin",          "type": "tab", "label": "Admin",          "disabled": false, "info": "Health check, trace lookup, and DLC inspection endpoints." },
+
+  
+  {
+    "id": "example-http-in", "type": "http in", "z": "tab-example",
+    "name": "GET /hello", "url": "/hello", "method": "get",
+    "upload": false, "swaggerDoc": "",
+    "x": 140, "y": 80, "wires": [["example-fn"]]
+  },
+  {
+    "id": "example-fn", "type": "function", "z": "tab-example",
+    "name": "Say hello",
+    "func": "msg.payload = { message: 'Hello from Node-RED!' };\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 320, "y": 80, "wires": [["example-http-out"]]
+  },
+  {
+    "id": "example-http-out", "type": "http response", "z": "tab-example",
+    "name": "HTTP Response", "statusCode": "200",
+    "headers": { "content-type": "application/json" },
+    "x": 520, "y": 80, "wires": []
+  },
+
+  
+  {
+    "id": "n-http-in", "type": "http in", "z": "tab-orchestration",
+    "name": "POST /order", "url": "/order", "method": "post",
+    "upload": false, "swaggerDoc": "",
+    "x": 140, "y": 80, "wires": [["n-init"]]
+  },
+
+  
+  {
+    "id": "n-init", "type": "function", "z": "tab-orchestration",
+    "name": "Init: correlationId + trace",
+    "func": "function uuid4() {\n  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {\n    var r = Math.random() * 16 | 0, v = c === 'x' ? r : (r & 0x3 | 0x8);\n    return v.toString(16);\n  });\n}\nmsg.correlationId =\n  msg.payload.correlationId ||\n  (msg.req.headers && msg.req.headers['x-correlation-id']) ||\n  uuid4();\nmsg.trace         = [];\nmsg.orderId       = null;\nmsg.transactionId = null;\nmsg.reservationId = null;\nmsg._times        = { start: Date.now() };\nmsg.canonical     = null;\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 340, "y": 80, "wires": [["n-cbr"]]
+  },
+
+ 
+  {
+    "id": "n-cbr", "type": "function", "z": "tab-orchestration",
+    "name": "Content-Based Router",
+    "func": "const ct = (msg.req.headers && msg.req.headers['content-type']) || '';\nif (ct.includes('xml')) {\n  return [msg, null, null];  // B2B XML\n} else if (msg.payload && (msg.payload.source === 'mobile-app' || msg.payload.orderType === 'express')) {\n  return [null, msg, null];  // Mobile / express\n} else {\n  return [null, null, msg];  // Web (default)\n}",
+    "outputs": 3, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 560, "y": 80,
+    "wires": [["n-xml-parse"], ["n-tr-mobile"], ["n-tr-web"]]
+  },
+
+  
+  {
+    "id": "n-xml-parse", "type": "xml", "z": "tab-orchestration",
+    "name": "Parse B2B XML", "property": "payload", "attr": "", "chr": "",
+    "x": 160, "y": 200, "wires": [["n-tr-b2b"]]
+  },
+
+  
+  {
+    "id": "n-tr-b2b", "type": "function", "z": "tab-orchestration",
+    "name": "Transform: B2B → canonical",
+    "func": "const p     = msg.payload;\nconst order = (p.Order && p.Order[0]) || {};\nconst raw   = (order.Items && order.Items[0] && order.Items[0].Item) || [];\nconst arr   = Array.isArray(raw) ? raw : [raw];\nconst items = arr.map(function(i) {\n  return {\n    productId: i.ProductID ? i.ProductID[0] : 'unknown',\n    quantity:  parseInt(i.Quantity ? i.Quantity[0] : 1)\n  };\n});\nmsg.canonical = {\n  correlationId: msg.correlationId,\n  customer: {\n    id:   order.BuyerID   ? order.BuyerID[0]   : '',\n    name: order.BuyerName ? order.BuyerName[0] : ''\n  },\n  items:       items,\n  currency:    order.Currency    ? order.Currency[0]    : 'EUR',\n  orderType:   'b2b',\n  source:      'b2b',\n  totalAmount: parseFloat(order.TotalAmount ? order.TotalAmount[0] : 0) || 0\n};\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 160, "y": 280, "wires": [["n-order-prep"]]
+  },
+
+  
+  {
+    "id": "n-tr-mobile", "type": "function", "z": "tab-orchestration",
+    "name": "Transform: mobile → canonical",
+    "func": "const p = msg.payload;\nmsg.canonical = {\n  correlationId: msg.correlationId,\n  customer: { id: p.cid || p.customer_id || '', name: p.name || p.customer_name || '' },\n  items:       p.itms || p.items || [],\n  currency:    p.cur  || p.currency || 'EUR',\n  orderType:   'express',\n  source:      'mobile',\n  totalAmount: parseFloat(p.amt || p.totalAmount || p.amount || 0) || 0\n};\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 420, "y": 200, "wires": [["n-order-prep"]]
+  },
+
+  
+  {
+    "id": "n-tr-web", "type": "function", "z": "tab-orchestration",
+    "name": "Transform: web → canonical",
+    "func": "const p = msg.payload;\nmsg.canonical = {\n  correlationId: msg.correlationId,\n  customer:    p.customer || { id: p.customer_id || '', name: p.customer_name || '' },\n  items:       p.items || [],\n  currency:    p.currency  || 'EUR',\n  orderType:   p.orderType || 'standard',\n  source:      p.source    || 'web',\n  totalAmount: parseFloat(p.totalAmount || p.amount || 0) || 0\n};\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 680, "y": 200, "wires": [["n-order-prep"]]
+  },
+
+  
+  {
+    "id": "n-order-prep", "type": "function", "z": "tab-orchestration",
+    "name": "Prepare: record order",
+    "func": "msg.headers = { 'Content-Type': 'application/json', 'X-Correlation-Id': msg.correlationId };\nmsg.payload  = Object.assign({}, msg.canonical, { correlationId: msg.correlationId });\nmsg._times.orderStart = Date.now();\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 420, "y": 380, "wires": [["n-order-req"]]
+  },
+  {
+    "id": "n-order-req", "type": "http request", "z": "tab-orchestration",
+    "name": "→ Order Service  POST /orders",
+    "method": "POST", "ret": "obj", "paytoqs": "ignore",
+    "url": "http://order-service:3001/orders",
+    "tls": "", "persist": false, "proxy": "", "authType": "",
+    "x": 420, "y": 460, "wires": [["n-payment-prep"]]
+  },
+
+  
+  {
+    "id": "n-payment-prep", "type": "function", "z": "tab-orchestration",
+    "name": "Prepare: authorize payment",
+    "func": "const resp = msg.payload;\nmsg.orderId = (resp && resp.orderId) ? resp.orderId : ('ord-' + msg.correlationId.slice(0, 8));\nmsg.headers = { 'Content-Type': 'application/json', 'X-Correlation-Id': msg.correlationId };\nmsg.payload = {\n  orderId:       msg.orderId,\n  correlationId: msg.correlationId,\n  amount:        msg.canonical.totalAmount,\n  currency:      msg.canonical.currency\n};\nmsg._times.paymentStart = Date.now();\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 420, "y": 540, "wires": [["n-payment-req"]]
+  },
+  {
+    "id": "n-payment-req", "type": "http request", "z": "tab-orchestration",
+    "name": "→ Payment Service  POST /payment/authorize",
+    "method": "POST", "ret": "obj", "paytoqs": "ignore",
+    "url": "http://payment-service:3002/payment/authorize",
+    "tls": "", "persist": false, "proxy": "", "authType": "",
+    "x": 420, "y": 620, "wires": [["n-payment-switch"]]
+  },
+  {
+    "id": "n-payment-switch", "type": "switch", "z": "tab-orchestration",
+    "name": "Payment: authorized?",
+    "property": "statusCode", "propertyType": "msg",
+    "rules": [
+      { "t": "eq", "v": "422", "vt": "num" },
+      { "t": "else" }
+    ],
+    "checkall": "false", "repair": false, "outputs": 2,
+    "x": 420, "y": 700,
+    "wires": [["n-failed-fn"], ["n-inventory-prep"]]
+  },
+
+  
+  {
+    "id": "n-failed-fn", "type": "function", "z": "tab-orchestration",
+    "name": "Build: failed response",
+    "func": "msg.trace.push({ step: 'payment', status: 'rejected', durationMs: Date.now() - msg._times.paymentStart });\nconst traces = global.get('traces') || {};\nif (msg.orderId) { traces[msg.orderId] = msg.trace; global.set('traces', traces); }\nmsg.payload    = { orderId: msg.orderId, correlationId: msg.correlationId, status: 'failed', trace: msg.trace };\nmsg.statusCode = 200;\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 180, "y": 780, "wires": [["n-http-out-failed"]]
+  },
+  {
+    "id": "n-http-out-failed", "type": "http response", "z": "tab-orchestration",
+    "name": "HTTP Response", "statusCode": "",
+    "headers": { "content-type": "application/json" },
+    "x": 180, "y": 860, "wires": []
+  },
+
+  
+  {
+    "id": "n-inventory-prep", "type": "function", "z": "tab-orchestration",
+    "name": "Prepare: reserve inventory",
+    "func": "const payResp = msg.payload;\nmsg.transactionId = payResp.transactionId;\nmsg.trace.push({ step: 'payment', status: 'success', durationMs: Date.now() - msg._times.paymentStart });\nmsg.headers = { 'Content-Type': 'application/json', 'X-Correlation-Id': msg.correlationId };\nmsg.payload = { orderId: msg.orderId, correlationId: msg.correlationId, items: msg.canonical.items };\nmsg._times.inventoryStart = Date.now();\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 640, "y": 780, "wires": [["n-inventory-req"]]
+  },
+  {
+    "id": "n-inventory-req", "type": "http request", "z": "tab-orchestration",
+    "name": "→ Inventory Service  POST /inventory/reserve",
+    "method": "POST", "ret": "obj", "paytoqs": "ignore",
+    "url": "http://inventory-service:3003/inventory/reserve",
+    "tls": "", "persist": false, "proxy": "", "authType": "",
+    "x": 640, "y": 860, "wires": [["n-inventory-switch"]]
+  },
+  {
+    "id": "n-inventory-switch", "type": "switch", "z": "tab-orchestration",
+    "name": "Inventory: reserved?",
+    "property": "statusCode", "propertyType": "msg",
+    "rules": [
+      { "t": "eq", "v": "422", "vt": "num" },
+      { "t": "else" }
+    ],
+    "checkall": "false", "repair": false, "outputs": 2,
+    "x": 640, "y": 940,
+    "wires": [["n-comp1-prep"], ["n-notif-prep"]]
+  },
+
+  
+  {
+    "id": "n-comp1-prep", "type": "function", "z": "tab-orchestration",
+    "name": "Compensation: refund payment",
+    "func": "msg.trace.push({ step: 'inventory', status: 'unavailable', durationMs: Date.now() - msg._times.inventoryStart });\nmsg.headers = { 'Content-Type': 'application/json', 'X-Correlation-Id': msg.correlationId };\nmsg.payload = { orderId: msg.orderId, correlationId: msg.correlationId, transactionId: msg.transactionId };\nmsg._times.refund1Start = Date.now();\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 400, "y": 1020, "wires": [["n-comp1-req"]]
+  },
+  {
+    "id": "n-comp1-req", "type": "http request", "z": "tab-orchestration",
+    "name": "→ Payment Service  POST /payment/refund",
+    "method": "POST", "ret": "obj", "paytoqs": "ignore",
+    "url": "http://payment-service:3002/payment/refund",
+    "tls": "", "persist": false, "proxy": "", "authType": "",
+    "x": 400, "y": 1100, "wires": [["n-comp1-done"]]
+  },
+  {
+    "id": "n-comp1-done", "type": "function", "z": "tab-orchestration",
+    "name": "Build: compensated (inv-fail)",
+    "func": "msg.trace.push({ step: 'compensation:payment-refund', status: 'success', durationMs: Date.now() - msg._times.refund1Start });\nconst traces = global.get('traces') || {};\nif (msg.orderId) { traces[msg.orderId] = msg.trace; global.set('traces', traces); }\nmsg.payload    = { orderId: msg.orderId, correlationId: msg.correlationId, status: 'compensated', trace: msg.trace };\nmsg.statusCode = 200;\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 400, "y": 1180, "wires": [["n-http-out-comp1"]]
+  },
+  {
+    "id": "n-http-out-comp1", "type": "http response", "z": "tab-orchestration",
+    "name": "HTTP Response", "statusCode": "",
+    "headers": { "content-type": "application/json" },
+    "x": 400, "y": 1260, "wires": []
+  },
+
+  
+  {
+    "id": "n-notif-prep", "type": "function", "z": "tab-orchestration",
+    "name": "Prepare: send notification",
+    "func": "const invResp = msg.payload;\nmsg.reservationId = invResp.reservationId;\nmsg.trace.push({ step: 'inventory', status: 'success', durationMs: Date.now() - msg._times.inventoryStart });\nmsg.headers = { 'Content-Type': 'application/json', 'X-Correlation-Id': msg.correlationId };\nmsg.payload = {\n  orderId:       msg.orderId,\n  correlationId: msg.correlationId,\n  type:          'order-confirmed',\n  message:       'Order ' + msg.orderId + ' confirmed and stock reserved'\n};\nmsg._times.notifStart = Date.now();\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 860, "y": 1020, "wires": [["n-notif-req"]]
+  },
+  {
+    "id": "n-notif-req", "type": "http request", "z": "tab-orchestration",
+    "name": "→ Notification Service  POST /notification/send",
+    "method": "POST", "ret": "obj", "paytoqs": "ignore",
+    "url": "http://notification-service:3004/notification/send",
+    "tls": "", "persist": false, "proxy": "", "authType": "",
+    "x": 860, "y": 1100, "wires": [["n-notif-switch"]]
+  },
+  {
+    "id": "n-notif-switch", "type": "switch", "z": "tab-orchestration",
+    "name": "Notification: sent?",
+    "property": "statusCode", "propertyType": "msg",
+    "rules": [
+      { "t": "gte", "v": "400", "vt": "num" },
+      { "t": "else" }
+    ],
+    "checkall": "false", "repair": false, "outputs": 2,
+    "x": 860, "y": 1180,
+    "wires": [["n-comp2-release-prep"], ["n-success-fn"]]
+  },
+
+  
+  {
+    "id": "n-success-fn", "type": "function", "z": "tab-orchestration",
+    "name": "Build: completed response",
+    "func": "msg.trace.push({ step: 'notification', status: 'success', durationMs: Date.now() - msg._times.notifStart });\nconst traces = global.get('traces') || {};\nif (msg.orderId) { traces[msg.orderId] = msg.trace; global.set('traces', traces); }\nmsg.payload    = { orderId: msg.orderId, correlationId: msg.correlationId, status: 'completed', trace: msg.trace };\nmsg.statusCode = 200;\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 1080, "y": 1260, "wires": [["n-http-out-success"]]
+  },
+  {
+    "id": "n-http-out-success", "type": "http response", "z": "tab-orchestration",
+    "name": "HTTP Response", "statusCode": "",
+    "headers": { "content-type": "application/json" },
+    "x": 1080, "y": 1340, "wires": []
+  },
+
+  
+  {
+    "id": "n-comp2-release-prep", "type": "function", "z": "tab-orchestration",
+    "name": "Compensation: release inventory",
+    "func": "msg.trace.push({ step: 'notification', status: 'failed', durationMs: Date.now() - msg._times.notifStart });\nmsg.headers = { 'Content-Type': 'application/json', 'X-Correlation-Id': msg.correlationId };\nmsg.payload = { orderId: msg.orderId, correlationId: msg.correlationId, reservationId: msg.reservationId };\nmsg._times.releaseStart = Date.now();\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 660, "y": 1260, "wires": [["n-comp2-release-req"]]
+  },
+  {
+    "id": "n-comp2-release-req", "type": "http request", "z": "tab-orchestration",
+    "name": "→ Inventory Service  POST /inventory/release",
+    "method": "POST", "ret": "obj", "paytoqs": "ignore",
+    "url": "http://inventory-service:3003/inventory/release",
+    "tls": "", "persist": false, "proxy": "", "authType": "",
+    "x": 660, "y": 1340, "wires": [["n-comp2-refund-prep"]]
+  },
+  {
+    "id": "n-comp2-refund-prep", "type": "function", "z": "tab-orchestration",
+    "name": "Compensation: refund after release",
+    "func": "msg.trace.push({ step: 'compensation:inventory-release', status: 'success', durationMs: Date.now() - msg._times.releaseStart });\nmsg.headers = { 'Content-Type': 'application/json', 'X-Correlation-Id': msg.correlationId };\nmsg.payload = { orderId: msg.orderId, correlationId: msg.correlationId, transactionId: msg.transactionId };\nmsg._times.refund2Start = Date.now();\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 660, "y": 1420, "wires": [["n-comp2-refund-req"]]
+  },
+  {
+    "id": "n-comp2-refund-req", "type": "http request", "z": "tab-orchestration",
+    "name": "→ Payment Service  POST /payment/refund",
+    "method": "POST", "ret": "obj", "paytoqs": "ignore",
+    "url": "http://payment-service:3002/payment/refund",
+    "tls": "", "persist": false, "proxy": "", "authType": "",
+    "x": 660, "y": 1500, "wires": [["n-comp2-done"]]
+  },
+  {
+    "id": "n-comp2-done", "type": "function", "z": "tab-orchestration",
+    "name": "Build: compensated (notif-fail)",
+    "func": "msg.trace.push({ step: 'compensation:payment-refund', status: 'success', durationMs: Date.now() - msg._times.refund2Start });\nconst traces = global.get('traces') || {};\nif (msg.orderId) { traces[msg.orderId] = msg.trace; global.set('traces', traces); }\nmsg.payload    = { orderId: msg.orderId, correlationId: msg.correlationId, status: 'compensated', trace: msg.trace };\nmsg.statusCode = 200;\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 660, "y": 1580, "wires": [["n-http-out-comp2"]]
+  },
+  {
+    "id": "n-http-out-comp2", "type": "http response", "z": "tab-orchestration",
+    "name": "HTTP Response", "statusCode": "",
+    "headers": { "content-type": "application/json" },
+    "x": 660, "y": 1660, "wires": []
+  },
+
+ 
+  {
+    "id": "n-catch", "type": "catch", "z": "tab-error-handling",
+    "name": "Catch all errors", "scope": null, "uncaught": false,
+    "x": 180, "y": 80, "wires": [["n-dlc-fn"]]
+  },
+  {
+    "id": "n-dlc-fn", "type": "function", "z": "tab-error-handling",
+    "name": "Dead Letter Channel",
+    "func": "const dlc = global.get('dlc') || [];\ndlc.push({\n  correlationId: msg.correlationId || null,\n  orderId:       msg.orderId       || null,\n  error:         msg.error ? msg.error.message : 'Unknown error',\n  timestamp:     new Date().toISOString(),\n  payload:       msg.payload\n});\nglobal.set('dlc', dlc);\nnode.warn('[DLC] correlationId=' + msg.correlationId + '  error=' + (msg.error ? msg.error.message : 'unknown'));\nmsg.payload = {\n  orderId:       msg.orderId       || null,\n  correlationId: msg.correlationId || null,\n  status:        'failed',\n  error:         msg.error ? msg.error.message : 'Internal error',\n  trace:         msg.trace || []\n};\nmsg.statusCode = 500;\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 400, "y": 80, "wires": [["n-dlc-http-out"]]
+  },
+  {
+    "id": "n-dlc-http-out", "type": "http response", "z": "tab-error-handling",
+    "name": "HTTP Response (error)", "statusCode": "",
+    "headers": { "content-type": "application/json" },
+    "x": 620, "y": 80, "wires": []
+  },
+
+ 
+  {
+    "id": "admin-health-in", "type": "http in", "z": "tab-admin",
+    "name": "GET /health", "url": "/health", "method": "get",
+    "upload": false, "swaggerDoc": "",
+    "x": 140, "y": 80, "wires": [["admin-health-fn"]]
+  },
+  {
+    "id": "admin-health-fn", "type": "function", "z": "tab-admin",
+    "name": "Health response",
+    "func": "msg.payload = { status: 'ok', service: 'node-red' };\nmsg.statusCode = 200;\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 320, "y": 80, "wires": [["admin-health-out"]]
+  },
+  {
+    "id": "admin-health-out", "type": "http response", "z": "tab-admin",
+    "name": "HTTP Response", "statusCode": "200",
+    "headers": { "content-type": "application/json" },
+    "x": 520, "y": 80, "wires": []
+  },
+
+  
+  {
+    "id": "admin-trace-in", "type": "http in", "z": "tab-admin",
+    "name": "GET /trace/:orderId", "url": "/trace/:orderId", "method": "get",
+    "upload": false, "swaggerDoc": "",
+    "x": 160, "y": 200, "wires": [["n-trace-fn"]]
+  },
+  {
+    "id": "n-trace-fn", "type": "function", "z": "tab-admin",
+    "name": "Return trace",
+    "func": "const traces = global.get('traces') || {};\nconst orderId = msg.req.params.orderId;\nconst trace   = traces[orderId];\nif (!trace) {\n  msg.statusCode = 404;\n  msg.payload    = { error: 'Trace not found', orderId: orderId };\n} else {\n  msg.statusCode = 200;\n  msg.payload    = { orderId: orderId, trace: trace };\n}\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 380, "y": 200, "wires": [["n-trace-out"]]
+  },
+  {
+    "id": "n-trace-out", "type": "http response", "z": "tab-admin",
+    "name": "HTTP Response", "statusCode": "",
+    "headers": { "content-type": "application/json" },
+    "x": 600, "y": 200, "wires": []
+  },
+
+  
+  {
+    "id": "n-dlc-admin-in", "type": "http in", "z": "tab-admin",
+    "name": "GET /admin/dlc", "url": "/admin/dlc", "method": "get",
+    "upload": false, "swaggerDoc": "",
+    "x": 160, "y": 320, "wires": [["n-dlc-admin-fn"]]
+  },
+  {
+    "id": "n-dlc-admin-fn", "type": "function", "z": "tab-admin",
+    "name": "Return DLC entries",
+    "func": "msg.payload    = global.get('dlc') || [];\nmsg.statusCode = 200;\nreturn msg;",
+    "outputs": 1, "noerr": 0, "initialize": "", "finalize": "", "libs": [],
+    "x": 380, "y": 320, "wires": [["n-dlc-admin-out"]]
+  },
+  {
+    "id": "n-dlc-admin-out", "type": "http response", "z": "tab-admin",
+    "name": "HTTP Response", "statusCode": "",
+    "headers": { "content-type": "application/json" },
+    "x": 600, "y": 320, "wires": []
+  }
+]
